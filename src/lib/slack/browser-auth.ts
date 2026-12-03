@@ -1,4 +1,4 @@
-import puppeteer, { Browser } from "puppeteer-core";
+import puppeteer, { Browser, Page } from "puppeteer-core";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -41,9 +41,18 @@ function findChrome(): string {
 export async function launchSlackAuth(): Promise<AuthResult> {
   const chromePath = findChrome();
 
+  // Persistent profile. Slack only exposes a workspace's token once that
+  // workspace has actually booted in this browser profile, so a throwaway
+  // profile can never see more than the one workspace you just signed into.
+  // Keeping the profile means every workspace you've ever opened here stays
+  // discoverable on later logins.
+  const profileDir = path.join(process.cwd(), "data", "chrome-profile");
+  fs.mkdirSync(profileDir, { recursive: true });
+
   const browser: Browser = await puppeteer.launch({
     headless: false,
     executablePath: chromePath,
+    userDataDir: profileDir,
     defaultViewport: { width: 460, height: 700 },
     ignoreDefaultArgs: ["--enable-automation"],
     args: [
@@ -57,55 +66,57 @@ export async function launchSlackAuth(): Promise<AuthResult> {
     ],
   });
 
+  let browserAlive = true;
+  browser.on("disconnected", () => {
+    browserAlive = false;
+  });
+
   const page = (await browser.pages())[0] || (await browser.newPage());
 
-  // Collect workspace tokens from Slack's boot API responses as the page loads.
-  // This is more reliable than scraping localStorage.
+  // Collect workspace tokens from Slack's boot API responses.
+  // client.boot fires once per workspace and carries that workspace's token.
   const interceptedTeams = new Map<string, DiscoveredWorkspace>();
 
-  page.on("response", async (response) => {
-    try {
-      const url = response.url();
-      // Slack's client boot and auth endpoints return team/token data
-      if (
-        (url.includes("/api/client.boot") ||
-          url.includes("/api/client.counts") ||
-          url.includes("/api/auth.findTeams")) &&
-        response.status() === 200
-      ) {
-        const json = await response.json();
-        // client.boot returns team info with token
-        if (json.ok && json.self && json.team) {
-          const team = json.team;
-          const id = (team.name || "")
-            .toLowerCase()
-            .replace(/[^a-z0-9]/g, "")
-            .slice(0, 20);
-          if (id && json.token_type === "xoxc" && team.id) {
+  const attachInterceptor = (p: Page) => {
+    p.on("response", async (response) => {
+      try {
+        const url = response.url();
+        if (
+          (url.includes("/api/client.boot") ||
+            url.includes("/api/client.counts") ||
+            url.includes("/api/auth.findTeams")) &&
+          response.status() === 200
+        ) {
+          const json = await response.json();
+          if (json.ok && json.team && json.team.id && json.api_token) {
+            const team = json.team;
             interceptedTeams.set(team.id, {
-              id,
+              id: "",
               teamId: team.id,
               name: team.name || "",
               domain: team.domain || "",
-              token: json.api_token || "",
+              token: json.api_token,
             });
           }
         }
+      } catch {
+        // Response parsing may fail — ignore
       }
-    } catch {
-      // Response parsing may fail — ignore
-    }
-  });
+    });
+  };
+
+  attachInterceptor(page);
 
   await page.goto("https://slack.com/signin#/signin", {
     waitUntil: "domcontentloaded",
   });
 
-  // Poll for login completion by checking for the "d" cookie on .slack.com
+  // Poll for login completion by checking for the "d" cookie on .slack.com.
+  // With a persistent profile this usually resolves on the first tick.
   const deadline = Date.now() + 300_000; // 5 minute timeout
   let dCookie: { name: string; value: string } | undefined;
 
-  while (Date.now() < deadline) {
+  while (Date.now() < deadline && browserAlive) {
     await new Promise((r) => setTimeout(r, 2000));
 
     try {
@@ -119,7 +130,9 @@ export async function launchSlackAuth(): Promise<AuthResult> {
       );
       if (dCookie) break;
     } catch {
-      break;
+      // Transient failure (usually a navigation tearing down the context).
+      // Keep waiting rather than aborting the whole login.
+      continue;
     }
   }
 
@@ -128,72 +141,129 @@ export async function launchSlackAuth(): Promise<AuthResult> {
     throw new Error("Login timed out. Try again.");
   }
 
-  // Navigate to app.slack.com to trigger client boot (populates tokens via network interception)
-  const currentUrl = page.url();
-  if (!currentUrl.includes("app.slack.com")) {
-    try {
-      await page.goto("https://app.slack.com/client", {
-        waitUntil: "domcontentloaded",
-        timeout: 15_000,
-      });
-    } catch {
-      // timeout is OK — boot API may have already fired
+  // ---- Workspace discovery -------------------------------------------------
+  //
+  // Two sources, merged. Neither is complete alone:
+  //   * client.boot interception yields a usable xoxc- token, but only for the
+  //     one team the client actually boots into.
+  //   * localConfig_v2 enumerates every team this profile knows about, but
+  //     teams that have never booted here carry no token.
+  //
+  // So: read the roster, then boot each tokenless team to make its client.boot
+  // fire. Booting happens in a second tab so it doesn't hijack the window the
+  // user is signing in with.
+
+  const discovered = new Map<string, DiscoveredWorkspace>();
+
+  const harvestIntercepted = () => {
+    for (const ws of interceptedTeams.values()) {
+      if (ws.teamId && ws.token) discovered.set(ws.teamId, ws);
     }
-  }
+  };
 
-  // Wait for network interception to capture team data, and poll localStorage as fallback
-  let teams: DiscoveredWorkspace[] = [];
-  const discoveryDeadline = Date.now() + 45_000; // 45s to find workspaces
-
-  while (Date.now() < discoveryDeadline) {
-    // Check intercepted network data first
-    if (interceptedTeams.size > 0) {
-      teams = [...interceptedTeams.values()].filter((t) => t.token && t.teamId);
-      if (teams.length > 0) break;
-    }
-
-    // Fallback: try localStorage
+  const readRoster = async (p: Page): Promise<DiscoveredWorkspace[]> => {
     try {
-      const lsTeams = await page.evaluate(() => {
+      return await p.evaluate(() => {
         try {
-          // Try localConfig_v2 (standard Slack storage)
           const raw = localStorage.getItem("localConfig_v2");
           if (!raw) return [];
           const config = JSON.parse(raw);
           if (!config.teams) return [];
-          const entries = Object.values(config.teams) as any[];
-          const valid = entries.filter((t: any) => t.token && t.id);
-          if (valid.length === 0) return [];
-          return valid.map((t: any) => ({
-            id: (t.name || "")
-              .toLowerCase()
-              .replace(/[^a-z0-9]/g, "")
-              .slice(0, 20),
-            teamId: t.id || "",
-            name: t.name || "",
-            domain: t.domain || "",
-            token: t.token || "",
-          }));
+          return (Object.values(config.teams) as Record<string, string>[])
+            .filter((t) => t && t.id)
+            .map((t) => ({
+              id: "",
+              teamId: t.id || "",
+              name: t.name || "",
+              domain: t.domain || "",
+              token: t.token || "",
+            }));
         } catch {
           return [];
         }
       });
-      if (lsTeams.length > 0) {
-        teams = lsTeams;
-        break;
-      }
     } catch {
-      // page context destroyed — rely on intercepted data
-      if (interceptedTeams.size > 0) {
-        teams = [...interceptedTeams.values()].filter((t) => t.token && t.teamId);
-      }
-      break;
+      return []; // page context torn down mid-navigation
+    }
+  };
+
+  const sweeper = await browser.newPage();
+  attachInterceptor(sweeper);
+
+  // Boot the default client so at least one team is live, then sweep.
+  try {
+    await sweeper.goto("https://app.slack.com/client", {
+      waitUntil: "domcontentloaded",
+      timeout: 20_000,
+    });
+  } catch {
+    // boot may still fire even if the load event never settles
+  }
+
+  const sweep = async (budgetMs: number) => {
+    const budget = Date.now() + budgetMs;
+
+    harvestIntercepted();
+    for (const t of await readRoster(sweeper)) {
+      if (t.teamId && t.token) discovered.set(t.teamId, t);
     }
 
-    await new Promise((r) => setTimeout(r, 2000));
+    const pending = (await readRoster(sweeper)).filter(
+      (t) => t.teamId && !discovered.has(t.teamId)
+    );
+
+    for (const t of pending) {
+      if (Date.now() > budget || !browserAlive) break;
+      try {
+        await sweeper.goto(`https://app.slack.com/client/${t.teamId}`, {
+          waitUntil: "domcontentloaded",
+          timeout: 20_000,
+        });
+      } catch {
+        // boot may still fire even if the load event never settles
+      }
+
+      const teamDeadline = Date.now() + 20_000;
+      while (Date.now() < teamDeadline && browserAlive) {
+        harvestIntercepted();
+        if (discovered.has(t.teamId)) break;
+        const fresh = (await readRoster(sweeper)).find(
+          (r) => r.teamId === t.teamId
+        );
+        if (fresh?.token) {
+          discovered.set(t.teamId, fresh);
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
+
+    harvestIntercepted();
+  };
+
+  // First pass over whatever this profile already knows.
+  await sweep(120_000);
+
+  // Then stay open so the user can sign into additional workspaces. Re-sweep
+  // periodically to pick those up. Ends when they close the window.
+  const idleDeadline = Date.now() + 300_000;
+  while (browserAlive && Date.now() < idleDeadline) {
+    await new Promise((r) => setTimeout(r, 5000));
+    if (!browserAlive) break;
+    await sweep(60_000);
   }
 
   try { await browser.close(); } catch {}
+
+  const slug = (s: string) =>
+    (s || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 20);
+
+  const teams: DiscoveredWorkspace[] = [...discovered.values()]
+    .filter((t) => t.teamId && t.token)
+    .map((t) => ({
+      ...t,
+      id: slug(t.name) || slug(t.domain) || t.teamId.toLowerCase(),
+    }));
 
   if (teams.length === 0) {
     throw new Error(
@@ -206,6 +276,7 @@ export async function launchSlackAuth(): Promise<AuthResult> {
     workspaces: teams,
   };
 }
+
 
 const COLORS = [
   "#3B82F6", "#22C55E", "#A855F7", "#F97316", "#EF4444",

@@ -122,9 +122,10 @@ export function AddWorkspaceModal({ onClose, onAdded }: Props) {
           {step === "idle" && (
             <div className="space-y-4">
               <p className="text-sm text-gray-400">
-                A Chrome window will open to Slack's sign-in page.
-                Log into any workspace — we'll detect all workspaces
-                linked to your account.
+                A Chrome window will open to Slack. Sign into any
+                workspaces you want to add, then close that window
+                when you&apos;re done — we&apos;ll detect every workspace it
+                has access to.
               </p>
               <button
                 onClick={startLogin}
@@ -139,9 +140,10 @@ export function AddWorkspaceModal({ onClose, onAdded }: Props) {
             <div className="flex flex-col items-center py-6 space-y-4">
               <div className="w-10 h-10 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
               <p className="text-sm text-gray-400 text-center">
-                Waiting for you to sign in...<br />
+                Detecting workspaces...<br />
                 <span className="text-gray-600 text-xs">
-                  Complete the login in the Chrome window that opened
+                  Sign in if prompted, then close the Chrome window
+                  when you&apos;ve added everything you want
                 </span>
               </p>
             </div>
