@@ -93,14 +93,25 @@ function showMainWindow(): void {
 // click handlers.
 const liveNotifications = new Set<Notification>();
 
-function showNotification(title: string, body: string, subtitle?: string): void {
+// Only Slack's own URL scheme may be opened from a notification click; the
+// URL comes from the renderer, so never hand arbitrary schemes to the OS.
+function isSlackUrl(url: unknown): url is string {
+  return typeof url === "string" && url.startsWith("slack://");
+}
+
+function showNotification(title: string, body: string, subtitle?: string, url?: string): void {
   if (!Notification.isSupported()) return;
   const n = new Notification({ title, subtitle, body, silent: false });
   liveNotifications.add(n);
   const release = () => liveNotifications.delete(n);
   n.on("click", () => {
     release();
-    showMainWindow();
+    if (isSlackUrl(url)) {
+      // Jump straight to the conversation in the Slack app.
+      void shell.openExternal(url);
+    } else {
+      showMainWindow();
+    }
   });
   n.on("close", release);
   n.on("failed", release);
@@ -116,7 +127,7 @@ function handleNewMessages(items: DesktopNotificationItem[]): void {
 
   if (items.length <= MAX_INDIVIDUAL_NOTIFICATIONS) {
     for (const item of items) {
-      showNotification(item.title, item.body, item.subtitle);
+      showNotification(item.title, item.body, item.subtitle, item.url);
     }
   } else {
     const first = items[0];

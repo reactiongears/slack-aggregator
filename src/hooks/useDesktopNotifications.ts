@@ -19,6 +19,7 @@ function toNotification(m: UnreadMessage): DesktopNotificationItem {
     title: m.userName || "New message",
     subtitle: `${m.workspaceName} · ${where}`,
     body: body || "(no text)",
+    url: m.deepLink,
   };
 }
 

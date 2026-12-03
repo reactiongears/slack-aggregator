@@ -5,6 +5,8 @@ export interface DesktopNotificationItem {
   title: string;
   subtitle?: string;
   body: string;
+  /** slack:// deep link opened when the notification is clicked. */
+  url?: string;
 }
 
 export interface DesktopBridge {
