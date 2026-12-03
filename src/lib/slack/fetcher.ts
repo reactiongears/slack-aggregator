@@ -262,7 +262,7 @@ async function fetchUnreadsForWorkspace(
         const channelMessages: UnreadMessage[] = [];
         for (const msg of msgs) {
           const userId = msg.user as string;
-          if (!userId) continue;
+          if (!userId || userId === myUserId) continue;
 
           const { displayName, avatarUrl } = await resolveUser(client, config.id, userId);
           const messageTs = msg.ts as string;

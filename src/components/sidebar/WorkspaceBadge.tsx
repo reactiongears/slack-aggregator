@@ -10,6 +10,7 @@ interface WorkspaceBadgeProps {
   isSelected: boolean;
   onClick: () => void;
   onReauth?: () => void;
+  onContextMenu?: (e: React.MouseEvent, workspace: WorkspaceSummary) => void;
 }
 
 export function WorkspaceBadge({
@@ -17,6 +18,7 @@ export function WorkspaceBadge({
   isSelected,
   onClick,
   onReauth,
+  onContextMenu,
 }: WorkspaceBadgeProps) {
   const hasAuthError = workspace.error?.includes("invalid_auth");
   const [refreshing, setRefreshing] = useState(false);
@@ -26,7 +28,6 @@ export function WorkspaceBadge({
     setRefreshing(true);
 
     try {
-      // Try existing cookies from other workspaces first
       const res = await fetch("/api/auth/try-refresh", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -34,7 +35,6 @@ export function WorkspaceBadge({
       });
       const data = await res.json();
       if (data.ok) {
-        // Cookie from another workspace worked — feed will refresh automatically
         setRefreshing(false);
         return;
       }
@@ -46,9 +46,15 @@ export function WorkspaceBadge({
     onReauth?.();
   };
 
+  const handleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    onContextMenu?.(e, workspace);
+  };
+
   return (
     <button
       onClick={onClick}
+      onContextMenu={handleContextMenu}
       className={`flex items-center gap-3 w-full px-3 py-2.5 rounded-lg transition-colors ${
         isSelected
           ? "bg-gray-800 text-gray-100"

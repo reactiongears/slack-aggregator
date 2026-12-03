@@ -1,0 +1,40 @@
+appId: com.reactiongears.slack-aggregator
+productName: Slack Aggregator
+artifactName: ${productName}-${version}-${arch}.${ext}
+
+directories:
+  output: release
+  buildResources: build
+
+files:
+  - dist-electron/**/*
+  - dist-renderer/**/*
+  - package.json
+  - "!**/node_modules/*/{CHANGELOG.md,README.md,README,readme.md,readme}"
+  - "!**/node_modules/*/{test,tests,__tests__,example,examples,.github,.vscode}"
+  - "!**/node_modules/*/*.d.ts"
+  - "!**/node_modules/*.bin"
+  - "!**/*.map"
+
+asar: true
+asarUnpack:
+  - "node_modules/better-sqlite3/**/*"
+
+extraMetadata:
+  main: dist-electron/electron/main.js
+
+mac:
+  category: public.app-category.productivity
+  target:
+    - target: dir
+      arch: arm64
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  icon: public/icon-512.png
+  extendInfo:
+    LSUIElement: false
+    # Default notification style = "Alerts" (stay on screen until dismissed).
+    # The user can still change it in System Settings → Notifications.
+    NSUserNotificationAlertStyle: alert
+  artifactName: ${productName}-${version}-${arch}.${ext}

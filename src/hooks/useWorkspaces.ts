@@ -16,7 +16,7 @@ interface WorkspaceStatus {
 const fetcher = (url: string) => fetch(url).then((res) => res.json());
 
 export function useWorkspaces() {
-  const { data, error, isLoading } = useSWR<{ workspaces: WorkspaceStatus[] }>(
+  const { data, error, isLoading, mutate } = useSWR<{ workspaces: WorkspaceStatus[] }>(
     "/api/workspaces",
     fetcher,
     {
@@ -29,5 +29,6 @@ export function useWorkspaces() {
     workspaces: data?.workspaces ?? [],
     isLoading,
     isError: !!error,
+    refresh: () => mutate(),
   };
 }

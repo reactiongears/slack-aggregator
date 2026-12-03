@@ -2,6 +2,7 @@
   "name": "slack-aggregator",
   "version": "0.1.0",
   "private": true,
+  "main": "dist-electron/electron/main.js",
   "scripts": {
     "dev": "next dev",
     "build": "next build",
@@ -9,7 +10,16 @@
     "launch": "bash scripts/launch.sh",
     "stop": "bash scripts/launch.sh stop",
     "lint": "eslint",
-    "setup": "node scripts/setup.mjs"
+    "setup": "node scripts/setup.mjs",
+    "electron:main": "tsc -p tsconfig.main.json && tsc-alias -p tsconfig.main.json",
+    "electron:main:watch": "concurrently -k \"tsc -p tsconfig.main.json --watch --preserveWatchOutput\" \"tsc-alias -p tsconfig.main.json --watch\"",
+    "electron:renderer:dev": "vite",
+    "electron:shell": "npm run electron:main && electron .",
+    "electron:renderer:build": "vite build",
+    "electron:dev": "npm run electron:main && SA_RENDERER=vite concurrently -k -n vite,main,electron -c cyan,magenta,yellow \"npm run electron:renderer:dev\" \"npm run electron:main:watch\" \"wait-on http://localhost:5173 dist-electron/main.js && electron .\"",
+    "electron:build": "npm run electron:renderer:build && npm run electron:main && electron-builder",
+    "electron:build:shell": "bash scripts/build-shell.sh",
+    "electron:rebuild": "electron-rebuild -f -w better-sqlite3"
   },
   "dependencies": {
     "@emoji-mart/data": "^1.2.1",
@@ -25,14 +35,23 @@
     "swr": "^2.4.0"
   },
   "devDependencies": {
+    "@electron/rebuild": "^4.0.4",
     "@tailwindcss/postcss": "^4",
     "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^4.7.0",
+    "concurrently": "^9.2.1",
+    "dotenv": "^16.6.1",
+    "electron": "^41.3.0",
+    "electron-builder": "^26.8.1",
     "eslint": "^9",
     "eslint-config-next": "16.1.6",
     "tailwindcss": "^4",
-    "typescript": "^5"
+    "tsc-alias": "^1.8.16",
+    "typescript": "^5",
+    "vite": "^6.4.2",
+    "wait-on": "^9.0.5"
   }
 }

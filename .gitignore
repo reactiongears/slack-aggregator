@@ -49,3 +49,8 @@ debug-*.js
 # typescript
 *.tsbuildinfo
 next-env.d.ts
+# Electron
+dist-electron/
+dist-renderer/
+release/
+.slack-aggregator*.pid

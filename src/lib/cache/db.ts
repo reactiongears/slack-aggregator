@@ -6,7 +6,7 @@ let db: Database.Database | null = null;
 export function getDb(): Database.Database {
   if (db) return db;
 
-  const dbPath = path.join(process.cwd(), "data", "cache.db");
+  const dbPath = process.env.SA_DB_PATH || path.join(process.cwd(), "data", "cache.db");
   db = new Database(dbPath);
 
   // Enable WAL mode for better concurrent read performance

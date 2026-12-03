@@ -4,6 +4,7 @@ import { useState, useMemo, useCallback, useEffect } from "react";
 import { useFeed } from "@/hooks/useFeed";
 import { useWorkspaces } from "@/hooks/useWorkspaces";
 import { useFavicon } from "@/hooks/useFavicon";
+import { useDesktopNotifications } from "@/hooks/useDesktopNotifications";
 import { FeedItem } from "./FeedItem";
 import { FeedSkeleton } from "./FeedSkeleton";
 import { EmptyState } from "./EmptyState";
@@ -12,8 +13,11 @@ import { WorkspaceList } from "../sidebar/WorkspaceList";
 import { Header } from "../header/Header";
 import { AddWorkspaceModal } from "../sidebar/AddWorkspaceModal";
 import { IgnoreListPanel } from "../sidebar/IgnoreListPanel";
+import { WorkspaceContextMenu } from "../sidebar/WorkspaceContextMenu";
+import { WorkspaceSettingsPanel } from "../sidebar/WorkspaceSettingsPanel";
+import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { getDateLabel } from "@/lib/utils/time";
-import { UnreadMessage } from "@/lib/slack/types";
+import { UnreadMessage, WorkspaceSummary } from "@/lib/slack/types";
 
 interface IgnoreEntry {
   type: "user" | "channel";
@@ -35,6 +39,25 @@ export function FeedContainer() {
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [markingRead, setMarkingRead] = useState(false);
+
+  // Workspace context menu & settings
+  const [wsContextMenu, setWsContextMenu] = useState<{
+    x: number;
+    y: number;
+    workspace: WorkspaceSummary;
+  } | null>(null);
+  const [settingsWorkspace, setSettingsWorkspace] = useState<WorkspaceSummary | null>(null);
+  const [confirmRemoveWs, setConfirmRemoveWs] = useState<WorkspaceSummary | null>(null);
+  const [removingWs, setRemovingWs] = useState(false);
+  const [orderOverride, setOrderOverride] = useState<string[] | null>(null);
+
+  const handleWsContextMenu = useCallback(
+    (e: React.MouseEvent, workspace: WorkspaceSummary) => {
+      e.preventDefault();
+      setWsContextMenu({ x: e.clientX, y: e.clientY, workspace });
+    },
+    []
+  );
 
   // Ignore list
   const [ignores, setIgnores] = useState<IgnoreEntry[]>([]);
@@ -102,17 +125,95 @@ export function FeedContainer() {
   }, [contextMenu, fetchIgnores]);
 
   const { feed, isLoading, isError, refresh, removeMessage } = useFeed(selectedWorkspace);
-  const { workspaces: wsStatus } = useWorkspaces();
+  const { workspaces: wsStatus, refresh: refreshWorkspaces } = useWorkspaces();
 
-  // Merge workspace icons from /api/workspaces into feed workspaces
+  // Messages with ignores applied (used for badge counts)
+  const isNotIgnored = useCallback(
+    (m: UnreadMessage) =>
+      !ignores.some(
+        (ig) =>
+          ig.workspaceId === m.workspaceId &&
+          ((ig.type === "user" && ig.id === m.userId) ||
+            (ig.type === "channel" && ig.id === m.channelId))
+      ),
+    [ignores]
+  );
+
+  const feedMessages = feed?.messages;
+  const messagesAfterIgnores = useMemo(() => {
+    if (!feedMessages) return [];
+    if (ignores.length === 0) return feedMessages;
+    return feedMessages.filter(isNotIgnored);
+  }, [feedMessages, ignores, isNotIgnored]);
+
+  // Native notifications + Dock badge when running in the Electron shell
+  useDesktopNotifications(feedMessages, isNotIgnored, selectedWorkspace ?? "all");
+
+  // Merge workspace icons and adjust unread counts to exclude ignored messages
   const workspacesWithIcons = useMemo(() => {
     if (!feed?.workspaces) return [];
     const iconMap = new Map(wsStatus.map((ws) => [ws.id, ws.icon]));
-    return feed.workspaces.map((ws) => ({
+    // Count messages per workspace after ignores
+    const countByWs = new Map<string, number>();
+    for (const m of messagesAfterIgnores) {
+      countByWs.set(m.workspaceId, (countByWs.get(m.workspaceId) ?? 0) + 1);
+    }
+    const enriched: WorkspaceSummary[] = feed.workspaces.map((ws) => ({
       ...ws,
       icon: ws.icon || iconMap.get(ws.id) || "",
+      unreadCount: countByWs.get(ws.id) ?? 0,
     }));
-  }, [feed?.workspaces, wsStatus]);
+    if (!orderOverride) return enriched;
+    const byId = new Map(enriched.map((w) => [w.id, w]));
+    const reordered: WorkspaceSummary[] = [];
+    for (const id of orderOverride) {
+      const w = byId.get(id);
+      if (w) reordered.push(w);
+    }
+    // Append any workspaces missing from the override (newly added)
+    for (const w of enriched) {
+      if (!orderOverride.includes(w.id)) reordered.push(w);
+    }
+    return reordered;
+  }, [feed?.workspaces, wsStatus, messagesAfterIgnores, orderOverride]);
+
+  const handleRemoveWorkspace = useCallback(async (id: string) => {
+    await fetch(`/api/workspaces/${id}`, { method: "DELETE" });
+    setOrderOverride((prev) => (prev ? prev.filter((x) => x !== id) : prev));
+    refresh();
+    refreshWorkspaces();
+  }, [refresh, refreshWorkspaces]);
+
+  const confirmRemove = useCallback(async () => {
+    if (!confirmRemoveWs) return;
+    setRemovingWs(true);
+    try {
+      await handleRemoveWorkspace(confirmRemoveWs.id);
+      if (selectedWorkspace === confirmRemoveWs.id) setSelectedWorkspace(undefined);
+      setConfirmRemoveWs(null);
+    } finally {
+      setRemovingWs(false);
+    }
+  }, [confirmRemoveWs, handleRemoveWorkspace, selectedWorkspace]);
+
+  const handleReorderWorkspaces = useCallback(
+    async (newIds: string[]) => {
+      setOrderOverride(newIds);
+      try {
+        const res = await fetch("/api/workspaces/order", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ids: newIds }),
+        });
+        if (!res.ok) throw new Error("reorder failed");
+        refresh();
+        refreshWorkspaces();
+      } catch {
+        setOrderOverride(null);
+      }
+    },
+    [refresh, refreshWorkspaces]
+  );
 
   const handleMarkRead = useCallback(async () => {
     if (!contextMenu) return;
@@ -131,24 +232,9 @@ export function FeedContainer() {
     });
   }, [contextMenu, removeMessage]);
 
-  // Filter messages
+  // Filter messages (type + search filters on top of ignores)
   const filteredMessages = useMemo(() => {
-    if (!feed?.messages) return [];
-
-    let messages = feed.messages;
-
-    // Filter out ignored users and channels
-    if (ignores.length > 0) {
-      messages = messages.filter(
-        (m) =>
-          !ignores.some(
-            (ig) =>
-              ig.workspaceId === m.workspaceId &&
-              ((ig.type === "user" && ig.id === m.userId) ||
-                (ig.type === "channel" && ig.id === m.channelId))
-          )
-      );
-    }
+    let messages = messagesAfterIgnores;
 
     // Filter by type
     if (filterType === "mentions") {
@@ -220,8 +306,8 @@ export function FeedContainer() {
     setMarkingRead(false);
   }, [selectedIds, markingRead, feed?.messages, removeMessage]);
 
-  // Update page title and favicon with unread count
-  const totalUnread = feed?.totalUnread ?? 0;
+  // Update page title and favicon with unread count (after ignores)
+  const totalUnread = messagesAfterIgnores.length;
   useFavicon(totalUnread);
   if (typeof document !== "undefined") {
     document.title =
@@ -262,6 +348,8 @@ export function FeedContainer() {
           onSelect={setSelectedWorkspace}
           onAddWorkspace={() => setShowAddWorkspace(true)}
           onReauth={() => setShowAddWorkspace(true)}
+          onWorkspaceContextMenu={handleWsContextMenu}
+          onReorder={handleReorderWorkspaces}
         />
         <div className="p-3 border-t border-gray-800 space-y-1">
           <p className="text-[10px] font-semibold text-gray-500 uppercase tracking-wider mb-2">
@@ -536,6 +624,47 @@ export function FeedContainer() {
         <IgnoreListPanel
           onClose={() => setShowIgnoreList(false)}
           onChanged={fetchIgnores}
+        />
+      )}
+
+      {/* Workspace context menu */}
+      {wsContextMenu && (
+        <WorkspaceContextMenu
+          x={wsContextMenu.x}
+          y={wsContextMenu.y}
+          workspaceName={wsContextMenu.workspace.name}
+          onSettings={() => setSettingsWorkspace(wsContextMenu.workspace)}
+          onReauth={() => setShowAddWorkspace(true)}
+          onRemove={() => setConfirmRemoveWs(wsContextMenu.workspace)}
+          onClose={() => setWsContextMenu(null)}
+        />
+      )}
+
+      {/* Confirm workspace removal */}
+      {confirmRemoveWs && (
+        <ConfirmDialog
+          title="Remove workspace?"
+          message={
+            <>
+              Remove <strong className="text-gray-200">{confirmRemoveWs.name}</strong> from
+              the sidebar? This deletes its saved token and cookie. You can re-add it anytime.
+            </>
+          }
+          confirmLabel="Yes, Remove"
+          destructive
+          busy={removingWs}
+          onConfirm={confirmRemove}
+          onCancel={() => setConfirmRemoveWs(null)}
+        />
+      )}
+
+      {/* Workspace settings panel */}
+      {settingsWorkspace && (
+        <WorkspaceSettingsPanel
+          workspace={settingsWorkspace}
+          onReauth={() => setShowAddWorkspace(true)}
+          onRemove={handleRemoveWorkspace}
+          onClose={() => setSettingsWorkspace(null)}
         />
       )}
     </div>

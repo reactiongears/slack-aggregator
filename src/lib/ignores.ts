@@ -14,7 +14,7 @@ export interface IgnoreList {
   entries: IgnoreEntry[];
 }
 
-const DATA_DIR = path.join(process.cwd(), "data");
+const DATA_DIR = process.env.SA_DATA_DIR || path.join(process.cwd(), "data");
 const IGNORES_PATH = path.join(DATA_DIR, "ignores.json");
 
 function ensureDataDir() {
